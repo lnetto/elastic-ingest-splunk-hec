@@ -1,0 +1,105 @@
+# Expected output of `compat/hec_compat.py diff <Splunk> <plugin>` in e2e/run.sh, normalized (run markers,
+# Splunk's host:port, the sender's address and arrival times replaced). Splunk: splunk/splunk with a token like
+# the README's (no useACK, indexes main,rea) and one with useACK; plugin: envelope unwrap, ack on, one token.
+# e2e/run.sh fails if a version's diff has a block that is new, gone or different.
+# Regenerate: E2E_WRITE_EXPECTED=1 e2e/run.sh <version>, then check every block against compat/README.md
+# "Where the plugin differs" and put these '#' notes back (they say which bullet each block is).
+# a request without a channel is indexed and answered without an ackId (Splunk: code 10 on a useACK token)
+ack_event_no_channel
+     splunk: 400 {"code": 10, "text": "Data channel is missing"}  indexed=None
+     plugin: 200 {"code": 0, "text": "Success"}  indexed=None
+# Acknowledgment is one setting for every sender, not per token (ack is on for this run). ackIds are one counter per node, not per channel, so they differ from Splunk's per-channel numbers.
+ack_event_other_channel
+     splunk: 200 {"ackId": 0, "code": 0, "text": "Success"}  indexed=None
+     plugin: 200 {"ackId": 7, "code": 0, "text": "Success"}  indexed=None
+# Acknowledgment is one setting for every sender, not per token (ack is on for this run). ackIds are one counter per node, not per channel, so they differ from Splunk's per-channel numbers.
+ack_event_second
+     splunk: 200 {"ackId": 1, "code": 0, "text": "Success"}  indexed=None
+     plugin: 200 {"ackId": 6, "code": 0, "text": "Success"}  indexed=None
+# Acknowledgment is one setting for every sender, not per token (ack is on for this run). ackIds are one counter per node, not per channel, so they differ from Splunk's per-channel numbers.
+ack_event_with_channel
+     splunk: 200 {"ackId": 0, "code": 0, "text": "Success"}  indexed=None
+     plugin: 200 {"ackId": 5, "code": 0, "text": "Success"}  indexed=None
+# /ack answers true for every id (Splunk: false for an id it never issued)
+ack_query_known_and_unknown
+     splunk: 200 {"acks": {"0": true, "1": true, "2": true, "99": false}}  indexed=None
+     plugin: 200 {"acks": {"0": true, "1": true, "2": true, "99": true}}  indexed=None
+# ack is one setting, not per token: Splunk answers 14 for its token without useACK
+ack_query_noack_token
+     splunk: 400 {"code": 14, "text": "ACK is disabled"}  indexed=None
+     plugin: 200 {"acks": {"0": true}}  indexed=None
+# Acknowledgment is one setting for every sender, not per token (ack is on for this run). ackIds are one counter per node, not per channel, so they differ from Splunk's per-channel numbers.
+ack_raw_with_channel
+     splunk: 200 {"ackId": 2, "code": 0, "text": "Success"}  indexed=None
+     plugin: 200 {"ackId": 8, "code": 0, "text": "Success"}  indexed=None
+# Elasticsearch answers before the plugin for Authorization: Basic (Splunk takes the token as the password) and Bearer
+auth_basic_token_as_password
+     splunk: 200 {"code": 0, "text": "Success"}  indexed=None
+     plugin: 401 {"error": {"header": {"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}, "reason": "unable   indexed=None
+# Elasticsearch answers before the plugin for Authorization: Basic (Splunk takes the token as the password) and Bearer
+auth_basic_token_as_user
+     splunk: 401 {"code": 3, "text": "Invalid authorization"}  indexed=None
+     plugin: 401 {"error": {"header": {"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}, "reason": "unable   indexed=None
+# Elasticsearch answers before the plugin for Authorization: Basic (Splunk takes the token as the password) and Bearer
+auth_bearer
+     splunk: 401 {"code": 3, "text": "Invalid authorization"}  indexed=None
+     plugin: 401 {"error": {"additional_unsuccessful_credentials": "oauth2 token: invalid token", "header": {"WWW-Authenticate": ["Basic   indexed=None
+# it accepts a lowercase splunk scheme
+auth_splunk_lowercase
+     splunk: 401 {"code": 3, "text": "Invalid authorization"}  indexed=None
+     plugin: 200 {"code": 0, "text": "Success"}  indexed=None
+# it accepts boolean events
+event_bool
+     splunk: 400 {"code": 6, "invalid-event-number": 0, "text": "Invalid data format"}  indexed={'bool': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'bool': 1}
+# it accepts nested fields values
+fields_array_of_objects
+     splunk: 400 {"code": 15, "invalid-event-number": 0, "text": "Error in handling indexed fields"}  indexed={'f4': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'f4': 1}
+# it accepts nested fields values
+fields_nested_object
+     splunk: 400 {"code": 15, "invalid-event-number": 0, "text": "Error in handling indexed fields"}  indexed={'f3': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'f3': 1}
+# Elasticsearch answers before the plugin for the wrong HTTP method
+get_event
+     splunk: 405 {"code": 404, "text": "The requested URL was not found on this server."}  indexed={}
+     plugin: 405 {"error": "Incorrect HTTP method for uri [/services/collector/event] and method [GET], allowed: [POST]", "status": 405}  indexed={}
+# it accepts any index
+index_not_allowed
+     splunk: 400 {"code": 7, "invalid-event-number": 1, "text": "Incorrect index"}  indexed={'i2': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'i2': 1}
+# it accepts numbers as host / source / sourcetype
+meta_numbers
+     splunk: 400 {"code": 6, "invalid-event-number": 0, "text": "Invalid data format"}  indexed={'mn': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'mn': 1}
+# ack is on for every sender: /raw with a channel gets an ackId (Splunk's token here has no useACK)
+raw_channel_query_param
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'rcq': 1}
+     plugin: 200 {"ackId": 4, "code": 0, "text": "Success"}  indexed={'rcq': 1}
+# /raw is one event per line; Splunk merges lines by the sourcetype's line breaking. (+ ackId: ack on for every sender)
+raw_crlf_lines
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'rc': 1}
+     plugin: 200 {"ackId": 2, "code": 0, "text": "Success"}  indexed={'rc': 2}
+# /raw: Splunk takes the time from the text, the plugin uses arrival time. (+ ackId: ack on for every sender)
+raw_multiline
+   stored metadata differs: {'rm': {'time': (1760000000.0, ARRIVAL)}}
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'rm': 2}
+     plugin: 200 {"ackId": 1, "code": 0, "text": "Success"}  indexed={'rm': 2}
+# ack is on for every sender: /raw with a channel gets an ackId (Splunk's token here has no useACK)
+raw_query_meta
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'rq': 1}
+     plugin: 200 {"ackId": 3, "code": 0, "text": "Success"}  indexed={'rq': 1}
+# ack is on for every sender: /raw with a channel gets an ackId (Splunk's token here has no useACK)
+raw_with_channel
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'r1': 1}
+     plugin: 200 {"ackId": 0, "code": 0, "text": "Success"}  indexed={'r1': 1}
+# Elasticsearch answers before the plugin for Content-Type: text/plain
+text_plain_content_type
+     splunk: 200 {"code": 0, "text": "Success"}  indexed={'ct': 1}
+     plugin: 406 {"error": "Content-Type header [text/plain] is not supported", "status": 406}  indexed={'ct': 0}
+# it accepts extra top-level keys
+unknown_top_level_key
+     splunk: 400 {"code": 5, "text": "No data"}  indexed={'uk': 0}
+     plugin: 200 {"code": 0, "text": "Success"}  indexed={'uk': 1}
+
+45 identical of 69

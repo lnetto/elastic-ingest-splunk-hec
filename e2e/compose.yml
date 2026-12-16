@@ -1,0 +1,26 @@
+# Elasticsearch with the plugin baked in (e2e/run.sh builds ES_IMAGE from docker/Dockerfile), and a real
+# Splunk Enterprise to compare it with. Host ports are ephemeral (127.0.0.1::port): other harnesses, and
+# other Splunks, may be running on this machine at the same time.
+services:
+  es:
+    image: ${ES_IMAGE:?run through e2e/run.sh}
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ES_PASSWORD}
+      xpack.security.http.ssl.enabled: "false"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+      # README "Set up": let HEC requests reach the plugin
+      xpack.security.authc.anonymous.username: splunk_anonymous
+      xpack.security.authc.anonymous.roles: splunk_hec_anonymous
+      xpack.security.authc.anonymous.authz_exception: "false"
+    ports: ["127.0.0.1::9200"]
+
+  splunk:
+    image: splunk/splunk:${SPLUNK_VERSION:-10.6.2.5}
+    environment:
+      SPLUNK_START_ARGS: --accept-license
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_PASSWORD: ${SPLUNK_PASSWORD}
+      TZ: UTC
+    ports: ["127.0.0.1::8088", "127.0.0.1::8089"]
