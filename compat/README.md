@@ -17,8 +17,9 @@ python3 compat/hec_compat.py diff compat/splunk-10.0.8.json plugin.json
   by element: `[a,b,{bad` and `[a,b]{bad` index a and b and name event 2.
 * A number that isn't JSON (`01`, `1.`, `.5`, `00`) is code 6.
 * `time` is digits with at most one decimal point, as a number or a string. An integer of more than 10 digits
-  (leading zeros don't count) is seconds and a fraction: milliseconds (`1760000000123`), microseconds and nanoseconds
-  are all `2025-10-09T08:53:20.123Z`. A decimal is taken as written, so `1760000000123.0` is the year 57742, which
+  (leading zeros don't count) is seconds and a fraction, kept to the microsecond as Splunk does: milliseconds
+  (`1760000000123`) are `2025-10-09T08:53:20.123Z`, microseconds (`1760000000123456`) `…20.123456Z`, and nanoseconds
+  are rounded to the microsecond (`1760000000123456789` is `…20.123457Z`; Splunk truncates, `…20.123456Z`). A decimal is taken as written, so `1760000000123.0` is the year 57742, which
   Elasticsearch rejects (the event goes to the failure store). A sign (`-0` too), an exponent in a string, spaces, or
   an empty string is code 15; `null`, `true`, an object or an array is code 6. `/raw?time=` follows the same rules.
 * `{"event":{}}` is an event; `"event":null` and `fields` that isn't an object are code 6.

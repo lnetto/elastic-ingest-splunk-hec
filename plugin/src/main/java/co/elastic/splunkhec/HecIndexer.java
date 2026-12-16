@@ -12,6 +12,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.ingest.IngestProcessorException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.security.action.user.AuthenticateAction;
 import org.elasticsearch.xpack.core.security.action.user.AuthenticateRequest;
@@ -186,8 +187,7 @@ final class HecIndexer {
             BulkItemResponse item = items[n];
             if (item.isFailed()) {
                 failed++;
-                RestStatus st = item.getFailure().getStatus();
-                if (retryable(st)) {
+                if (retryable(item.getFailure())) {
                     retryable = true;
                 } else if (firstFailed < 0) {
                     firstFailed = eventOf.get(n);
@@ -210,6 +210,22 @@ final class HecIndexer {
      * data stream), or an internal error. Anything else is the event's own problem: the sender is told which
      * event, instead of Success.
      */
+    static boolean retryable(BulkItemResponse.Failure f) {
+        // an ingest pipeline that fails (a fail processor, a bad grok) answers 500, but it fails the same way on
+        // every resend, and a resend would index the batch's good events again
+        return retryable(f.getStatus()) && fromPipeline(f.getCause()) == false;
+    }
+
+    /** Whether an ingest processor raised it: IngestProcessorException, anywhere in the cause chain. */
+    static boolean fromPipeline(Throwable t) {
+        for (int depth = 0; t != null && depth < 16; t = t.getCause(), depth++) {
+            if (t instanceof IngestProcessorException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean retryable(RestStatus st) {
         return st == RestStatus.TOO_MANY_REQUESTS || st == RestStatus.SERVICE_UNAVAILABLE
             || st == RestStatus.UNAUTHORIZED || st == RestStatus.FORBIDDEN || st == RestStatus.NOT_FOUND

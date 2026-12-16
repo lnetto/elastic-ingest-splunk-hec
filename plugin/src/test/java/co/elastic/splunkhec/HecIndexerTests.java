@@ -14,6 +14,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.ingest.IngestFailures;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.security.action.user.AuthenticateResponse;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
@@ -72,6 +73,10 @@ class HecIndexerTests {
 
         /** {@code status} gives each item's failure status, or null for success. */
         static BulkResponse respond(BulkRequest b, Function<Integer, RestStatus> status) {
+            return respond(b, status, new IllegalArgumentException("refused"));
+        }
+
+        static BulkResponse respond(BulkRequest b, Function<Integer, RestStatus> status, Exception cause) {
             BulkItemResponse[] items = new BulkItemResponse[b.numberOfActions()];
             for (int n = 0; n < items.length; n++) {
                 RestStatus st = status.apply(n);
@@ -79,7 +84,7 @@ class HecIndexerTests {
                     ? BulkItemResponse.success(n, DocWriteRequest.OpType.CREATE,
                         new IndexResponse(new ShardId(new Index("x", "u"), 0), "d" + n, 1, 1, 1, true))
                     : BulkItemResponse.failure(n, DocWriteRequest.OpType.CREATE,
-                        new BulkItemResponse.Failure("x", "d" + n, new IllegalArgumentException("refused"), st));
+                        new BulkItemResponse.Failure("x", "d" + n, cause, st));
             }
             return new BulkResponse(items, 1);
         }
@@ -193,5 +198,26 @@ class HecIndexerTests {
         assertFalse(r.retryable());
         assertEquals(1, r.failed());
         assertEquals(2003, r.firstFailed());
+    }
+
+    @Test
+    void failingPipelineIsReportedNotRetried() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        // a fail processor: 500, like an internal error, but resending fails the same way and duplicates the rest
+        Exception pipeline = IngestFailures.processorFailed(new RuntimeException("forced"));
+        fake.answer = b -> FakeClient.respond(b, n -> n == 1 ? RestStatus.INTERNAL_SERVER_ERROR : null, pipeline);
+        HecIndexer.Result r = run(indexer(fake, true), 2);
+        assertFalse(r.retryable());
+        assertEquals(1, r.failed());
+        assertEquals(1, r.firstFailed());
+    }
+
+    @Test
+    void internalErrorIsStillRetried() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        fake.answer = b -> FakeClient.respond(b, n -> n == 1 ? RestStatus.INTERNAL_SERVER_ERROR : null);
+        assertTrue(run(indexer(fake, true), 2).retryable());
     }
 }
