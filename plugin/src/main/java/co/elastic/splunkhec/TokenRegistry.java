@@ -21,33 +21,38 @@ final class TokenRegistry {
     void set(List<String> entries) {
         validate(entries);
         Map<String, String> m = new HashMap<>();
-        for (String e : entries) {
-            String[] nv = split(e);
+        for (int i = 0; i < entries.size(); i++) {
+            String[] nv = split(entries, i);
             m.put(nv[1].toLowerCase(Locale.ROOT), nv[0]);
         }
         allowed = Map.copyOf(m);
     }
 
-    /** Rejects a bad PUT _cluster/settings up front. */
+    /**
+     * Rejects a bad PUT _cluster/settings up front. The message says which entry, never what it holds: a token pasted
+     * where its SHA-256 belongs must not come back in the error or reach the log (a base64 token ends in '=', so even
+     * what reads as the name can be the token).
+     */
     static void validate(List<String> entries) {
-        for (String e : entries) {
-            String[] nv = split(e);
+        for (int i = 0; i < entries.size(); i++) {
+            String[] nv = split(entries, i);
             if (SHA256.matcher(nv[1].toLowerCase(Locale.ROOT)).matches() == false) {
-                throw new IllegalArgumentException("splunk_hec.token_sha256: [" + nv[1] + "] is not a SHA-256 hex digest");
+                throw new IllegalArgumentException("splunk_hec.token_sha256: entry " + (i + 1) + " is not a SHA-256 hex digest "
+                    + "(64 hex characters, or name=<64 hex characters>)");
             }
         }
     }
 
     /** "name=value" or "value" -> {name or "", value}. */
-    private static String[] split(String entry) {
-        String e = entry.trim();
+    private static String[] split(List<String> entries, int i) {
+        String e = entries.get(i).trim();
         int eq = e.indexOf('=');
         if (eq <= 0) {
             return new String[] { "", e };
         }
         String name = e.substring(0, eq).trim();
         if (NAME.matcher(name).matches() == false) {
-            throw new IllegalArgumentException("splunk_hec token name [" + name + "] must match " + NAME.pattern());
+            throw new IllegalArgumentException("splunk_hec.token_sha256: the name of entry " + (i + 1) + " must match " + NAME.pattern());
         }
         return new String[] { name, e.substring(eq + 1).trim() };
     }

@@ -13,9 +13,14 @@ public final class HecSettings {
 
     private HecSettings() {}
 
-    /** Allowed HEC tokens as SHA-256 fingerprints, optionally named: "app-team=<sha256 hex>". */
+    /**
+     * Allowed HEC tokens as SHA-256 fingerprints, optionally named: "app-team=<sha256 hex>". Validated here, as part of
+     * the setting: an update consumer's validator fails inside Elasticsearch's "illegal value can't update [key] from
+     * [old] to [new]", which would answer a mistakenly pasted token back.
+     */
     public static final Setting<List<String>> TOKEN_SHA256 = Setting.stringListSetting(
         "splunk_hec.token_sha256",
+        TokenRegistry::validate,
         Property.NodeScope,
         Property.Dynamic
     );

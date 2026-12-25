@@ -570,4 +570,30 @@ class HecParserTests {
         // and only a metric event's fields are measurements
         assertEquals(1, HecParser.events(metric.apply(1001).replace("\"event\":\"metric\"", "\"event\":\"log\""), Map.of(), false, n -> {}).size());
     }
+
+    @Test
+    void badTokenEntryIsNamedByItsPositionNotEchoed() {
+        String sha = HecService.sha256("a-token");
+        TokenRegistry.validate(List.of("app=" + sha, sha));
+        // a token pasted where its SHA-256 belongs; base64 ones end in '=', so they read as a name with no value
+        for (String secret : List.of("s3cr3t-plaintext-token", "c2VjcmV0dG9rZW4=", "ab+/cd/secret==")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TokenRegistry.validate(List.of("app=" + sha, secret)));
+            assertFalse(e.getMessage().contains(secret.replace("=", "")), e.getMessage());
+            assertTrue(e.getMessage().contains("entry 2"), e.getMessage());
+
+            // as PUT _cluster/settings answers it: Elasticsearch must not add the value either
+            org.elasticsearch.common.logging.LogConfigurator.configureESLogging();  // ClusterSettings logs; give it a logger outside a node
+            org.elasticsearch.common.settings.ClusterSettings cs = new org.elasticsearch.common.settings.ClusterSettings(
+                org.elasticsearch.common.settings.Settings.EMPTY, java.util.Set.of(HecSettings.TOKEN_SHA256));
+            cs.addSettingsUpdateConsumer(HecSettings.TOKEN_SHA256, l -> {}, TokenRegistry::validate);
+            org.elasticsearch.common.settings.Settings update = org.elasticsearch.common.settings.Settings.builder()
+                .putList("splunk_hec.token_sha256", "app=" + sha, secret).build();
+            Exception put = assertThrows(IllegalArgumentException.class, () -> new org.elasticsearch.common.settings.SettingsUpdater(cs).updateSettings(
+                org.elasticsearch.cluster.ClusterState.EMPTY_STATE, org.elasticsearch.common.settings.Settings.EMPTY, update,
+                org.apache.logging.log4j.LogManager.getLogger(HecParserTests.class)));
+            for (Throwable t = put; t != null; t = t.getCause()) {
+                assertFalse(String.valueOf(t.getMessage()).contains(secret.replace("=", "")), String.valueOf(t.getMessage()));
+            }
+        }
+    }
 }
