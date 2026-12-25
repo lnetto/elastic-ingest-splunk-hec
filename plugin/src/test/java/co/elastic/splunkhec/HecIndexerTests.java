@@ -291,4 +291,18 @@ class HecIndexerTests {
         assertTrue(r.retryable());
         assertEquals(-1, r.firstFailed());
     }
+
+    @Test
+    void keyIsCheckedAgainBeforeEverySlice() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        // the key stops authenticating while the first slice is indexed: the second must not be sent as _system
+        fake.answer = b -> {
+            fake.who = Authentication.newRealmAuthentication(new User("_system"), new Authentication.RealmRef("native", "native", "node"));
+            return FakeClient.allIndexed(b);
+        };
+        HecIndexer.Result r = run(indexer(fake, true), 2500);
+        assertEquals(1, fake.bulks.size());
+        assertEquals(new HecIndexer.Result(2000, 500, true, -1), r);
+    }
 }
