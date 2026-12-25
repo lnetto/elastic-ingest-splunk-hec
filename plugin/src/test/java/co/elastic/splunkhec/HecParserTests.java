@@ -543,4 +543,31 @@ class HecParserTests {
     void defaultTargetIsOneStream() {
         assertEquals("logs-splunk.hec-default", HecSettings.TARGET.getDefault(org.elasticsearch.common.settings.Settings.EMPTY));
     }
+
+    @Test
+    void metricEventWithTooManyMeasuresIsRefused() throws Exception {
+        java.util.function.IntFunction<String> metric = n -> {
+            StringBuilder b = new StringBuilder("{\"event\":\"metric\",\"fields\":{\"region\":\"us-east\"");
+            for (int i = 0; i < n; i++) {
+                b.append(",\"metric_name:m").append(i).append("\":").append(i);
+            }
+            return b.append("}}").toString();
+        };
+        HecIndexer.Request req = new HecIndexer.Request("r", 0, "n", "1.2.3.4", "1.2.3.4", null, "event", null, null, new HecService.Caller("sha", "t"));
+        // 1,000 measurements in one event are fine: far more than a sender puts in one
+        assertEquals(1000, HecIndexer.toSources(HecParser.events(metric.apply(1000), Map.of(), false, n -> {}).get(0), req, true).size());
+        // one more and the event is refused like any other bad event: its number, the events before it kept
+        HecParser.Rejected r = assertThrows(HecParser.Rejected.class,
+            () -> HecParser.events("{\"event\":\"before\"}" + metric.apply(1001) + "{\"event\":\"after\"}", Map.of(), false, n -> {}));
+        assertEquals(15, r.outcome.code());
+        assertEquals(1, r.eventNumber);
+        assertEquals(1, r.accepted.size());
+        // the single-metric form counts too
+        String both = metric.apply(1000).replace("\"region\":\"us-east\"", "\"metric_name\":\"one.more\",\"_value\":1");
+        assertEquals(15, assertThrows(HecParser.Rejected.class, () -> HecParser.events(both, Map.of(), false, n -> {})).outcome.code());
+        // kept as sent it is one document, whatever is in it
+        assertEquals(1, HecIndexer.toSources(HecParser.events(metric.apply(1001), Map.of(), true, n -> {}).get(0), req, true).size());
+        // and only a metric event's fields are measurements
+        assertEquals(1, HecParser.events(metric.apply(1001).replace("\"event\":\"metric\"", "\"event\":\"log\""), Map.of(), false, n -> {}).size());
+    }
 }

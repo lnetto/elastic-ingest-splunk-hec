@@ -220,4 +220,75 @@ class HecIndexerTests {
         fake.answer = b -> FakeClient.respond(b, n -> n == 1 ? RestStatus.INTERNAL_SERVER_ERROR : null);
         assertTrue(run(indexer(fake, true), 2).retryable());
     }
+
+    /** {@code "event":"metric"} with {@code measures} measurements and one dimension of {@code dimChars} characters. */
+    static HecParser.HecEvent metric(int measures, int dimChars) {
+        Map<String, Object> fields = new java.util.LinkedHashMap<>();
+        fields.put("dim", "d".repeat(dimChars));
+        for (int i = 0; i < measures; i++) {
+            fields.put("metric_name:m" + i, i);
+        }
+        return new HecParser.HecEvent("metric", null, null, null, "st", null, fields);
+    }
+
+    static HecIndexer.Result run(HecIndexer ix, List<HecParser.HecEvent> events) {
+        AtomicReference<HecIndexer.Result> out = new AtomicReference<>();
+        ix.index(new ArrayList<>(events), REQ, ActionListener.wrap(out::set, e -> { throw new AssertionError(e); }));
+        return out.get();
+    }
+
+    @Test
+    void metricEventsDocumentsCountTowardsTheSlice() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        // 1500 events, a metric event of 1000 documents, one more event: 2501 documents
+        List<HecParser.HecEvent> events = events(1500);
+        events.add(metric(1000, 1));
+        events.addAll(events(1));
+        // the second slice starts inside the metric event (number 1500) and ends with event 1501
+        fake.answer = b -> FakeClient.respond(b, n -> fake.bulks.size() == 2 && n == 500 ? RestStatus.BAD_REQUEST : null);
+        HecIndexer.Result r = run(indexer(fake, true), events);
+        assertEquals(List.of(2000, 501), fake.bulks.stream().map(BulkRequest::numberOfActions).toList());
+        assertEquals(new HecIndexer.Result(2500, 1, false, 1501), r);
+
+        FakeClient inside = new FakeClient();
+        inside.who = apiKey();
+        inside.answer = b -> FakeClient.respond(b, n -> inside.bulks.size() == 2 && n == 499 ? RestStatus.BAD_REQUEST : null);
+        events = events(1500);
+        events.add(metric(1000, 1));
+        events.addAll(events(1));
+        assertEquals(1500, run(indexer(inside, true), events).firstFailed());
+    }
+
+    @Test
+    void metricEventWithALargeDimensionIsSentInSlices() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        // 600 documents of 50 kB each from one event of little more than 50 kB: 30 MB, never in one bulk
+        int dim = 50_000;
+        List<HecParser.HecEvent> events = events(1);
+        events.add(metric(600, dim));
+        events.addAll(events(1));
+        HecIndexer.Result r = run(indexer(fake, true), events);
+        assertEquals(new HecIndexer.Result(602, 0, false, -1), r);
+        assertTrue(fake.bulks.size() >= 4, fake.bulks.size() + " bulks");
+        for (BulkRequest b : fake.bulks) {
+            // a slice ends with the document that takes it over the limit
+            assertTrue(b.estimatedSizeInBytes() < HecIndexer.SLICE_BYTES + 2 * dim, b.estimatedSizeInBytes() + " bytes in one bulk");
+        }
+    }
+
+    @Test
+    void backPressureInsideAMetricEventStopsTheBatch() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        fake.answer = b -> FakeClient.respond(b, n -> fake.bulks.size() == 2 && n == 0 ? RestStatus.TOO_MANY_REQUESTS : null);
+        List<HecParser.HecEvent> events = events(1500);
+        events.add(metric(1000, 1));
+        events.addAll(events(500));
+        HecIndexer.Result r = run(indexer(fake, true), events);
+        assertEquals(2, fake.bulks.size());
+        assertTrue(r.retryable());
+        assertEquals(-1, r.firstFailed());
+    }
 }

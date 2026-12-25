@@ -94,7 +94,8 @@ it sends none or no name. `event.module: splunk_hec` says this plugin received t
 With `envelope: unwrap`, indexed fields go to `splunk.fields`, one `flattened` field however many keys senders
 use: query `splunk.fields.env: prod` in KQL or a `term` query. ES|QL returns it as one JSON column; filter with
 `WHERE QSTR("splunk.fields.env:prod")`, or read a key with `JSON_EXTRACT(_source, "splunk.fields.env")` after
-`FROM … METADATA _source`.
+`FROM … METADATA _source`. A metric event (`"event":"metric"`) becomes one document per measurement, with
+`metric.name` and `metric.value`; one with more than 1,000 measurements is refused with code 15 and its number.
 
 ## Settings
 
