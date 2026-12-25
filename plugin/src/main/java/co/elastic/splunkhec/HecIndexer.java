@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.core.security.action.user.AuthenticateRequest;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -94,14 +95,35 @@ final class HecIndexer {
         return security == false || authorization != null;
     }
 
-    /** One bulk request's worth of a batch: a large batch is indexed slice by slice, so only one slice of documents is in memory. */
+    /**
+     * One bulk request's worth of a batch: a large batch is indexed slice by slice, so only one slice of documents is in
+     * memory. Counted in documents: a metric event is several, each with all of its dimensions.
+     */
     static final int SLICE_EVENTS = 2000;
     static final long SLICE_BYTES = 8 * 1024 * 1024;
+
+    /**
+     * Most measurements in one metric event; with more, the event is refused (HecParser). Each is a document that repeats
+     * the event's dimensions, so without a limit one event of 1 MB could ask for gigabytes of them. Senders put the
+     * measurements of one resource at one time in an event: tens, rarely hundreds.
+     */
+    static final int MAX_MEASURES = 1000;
+
+    /** How many documents a metric event with these fields becomes; see {@link #toSources}. */
+    static int measures(Map<String, Object> fields) {
+        int n = fields.get("metric_name") != null ? 1 : 0;
+        for (String k : fields.keySet()) {
+            if (k.startsWith("metric_name:")) {
+                n++;
+            }
+        }
+        return n;
+    }
 
     void index(List<HecParser.HecEvent> events, Request req, ActionListener<Result> listener) {
         String auth = authorization;
         if (security == false) {
-            indexFrom(events, 0, req, null, Result.NONE, listener);
+            indexFrom(events, 0, null, req, null, Result.NONE, listener);
             return;
         }
         Result notIndexed = new Result(0, events.size(), true, -1);
@@ -117,7 +139,7 @@ final class HecIndexer {
             threadContext.putHeader("Authorization", auth);
             client.execute(AuthenticateAction.INSTANCE, AuthenticateRequest.INSTANCE, ActionListener.wrap(r -> {
                 if (r.authentication().isApiKey()) {
-                    indexFrom(events, 0, req, auth, Result.NONE, listener);
+                    indexFrom(events, 0, null, req, auth, Result.NONE, listener);
                 } else {
                     keyProblem("authenticates as [" + r.authentication().getEffectiveSubject().getUser().principal() + "], not as an API key",
                         null);
@@ -140,23 +162,34 @@ final class HecIndexer {
         }
     }
 
-    private void indexFrom(List<HecParser.HecEvent> events, int start, Request req, String auth, Result before,
-                           ActionListener<Result> listener) {
+    /**
+     * Indexes one slice, then the next. {@code rest}: the documents of event {@code start} that the slice before had no
+     * room for (a metric event's documents can span slices), or null to start with the whole event.
+     */
+    private void indexFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
+                           Result before, ActionListener<Result> listener) {
         BulkRequest bulk = new BulkRequest();
         boolean minimal = this.minimal;
         // event number of each bulk item: a metric event can be several documents
         List<Integer> eventOf = new ArrayList<>();
         int next = start;
-        while (next < events.size() && bulk.numberOfActions() < SLICE_EVENTS && bulk.estimatedSizeInBytes() < SLICE_BYTES) {
+        Iterator<Map<String, Object>> docs = rest;
+        // the limits are checked before every document, not every event: each document is serialized as it is added
+        while ((docs != null || next < events.size()) && bulk.numberOfActions() < SLICE_EVENTS && bulk.estimatedSizeInBytes() < SLICE_BYTES) {
             HecParser.HecEvent e = events.get(next);
-            events.set(next, null);  // the document holds it now; let the parsed event go
-            for (Map<String, Object> src : toSources(e, req, minimal)) {
-                bulk.add(new IndexRequest(resolveTarget(e)).opType(DocWriteRequest.OpType.CREATE).source(src));
-                eventOf.add(next);
+            if (docs == null) {
+                docs = toSources(e, req, minimal).iterator();
             }
-            next++;
+            bulk.add(new IndexRequest(resolveTarget(e)).opType(DocWriteRequest.OpType.CREATE).source(docs.next()));
+            eventOf.add(next);
+            if (docs.hasNext() == false) {
+                events.set(next++, null);  // the documents hold it now; let the parsed event go
+                docs = null;
+            }
         }
+        // an event some of whose documents are still to come is not done: it is where the next slice starts
         int end = next;
+        Iterator<Map<String, Object>> unsent = docs;
         try (ThreadContext.StoredContext ignore = threadContext.stashContext()) {
             if (auth != null) {
                 threadContext.putHeader("Authorization", auth);
@@ -164,7 +197,7 @@ final class HecIndexer {
             client.bulk(bulk, ActionListener.wrap(r -> {
                 Result sum = before.then(summarize(r, eventOf));
                 if (end < events.size() && sum.retryable() == false) {
-                    indexFrom(events, end, req, auth, sum, listener);
+                    indexFrom(events, end, unsent, req, auth, sum, listener);
                 } else {
                     // a retryable failure stops the batch: the sender resends all of it
                     int skipped = events.size() - end;

@@ -26,7 +26,8 @@ import java.util.zip.GZIPInputStream;
  *       ({@code host}, {@code source}, {@code sourcetype}, {@code index}, {@code time}).</li>
  * </ul>
  * A bad event stops the batch as Splunk does: the events before it are still indexed, and the sender gets
- * Splunk's code with the 0-based number of the bad event ({@link Rejected#accepted}).
+ * Splunk's code with the 0-based number of the bad event ({@link Rejected#accepted}). Unwrapped, a metric event with
+ * more than {@link HecIndexer#MAX_MEASURES} measurements is such an event, code 15; Splunk has no such limit.
  */
 final class HecParser {
 
@@ -120,6 +121,10 @@ final class HecParser {
                 Map<String, Object> copy = new LinkedHashMap<>();
                 f.forEach((k, v) -> copy.put(String.valueOf(k), v));
                 fields = copy;
+            }
+            // unwrapped, a metric event is a document per measurement, each with every other field: not without a limit
+            if (keep == false && "metric".equals(m.get("event")) && HecIndexer.measures(fields) > HecIndexer.MAX_MEASURES) {
+                throw new Rejected(HecService.INDEXED_FIELDS, i, out);
             }
             out.add(keep
                 ? new HecEvent(texts.get(i), null, params.get("host"), params.get("source"), params.get("sourcetype"), params.get("index"),
