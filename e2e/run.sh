@@ -302,6 +302,12 @@ EOF
 
   # --- target (README "Settings") ---
   check "target logs-myapp-default" "true" "$(set_setting '"splunk_hec.target":"logs-myapp-default"')"
+  # the README's key writes to logs-splunk.hec-* only: another target needs a key that covers it
+  check "the README key can't write to another target: busy" '503 {"text":"Server is busy","code":9}' "$(hec /event -d '{"event":"e2e-target-refused"}')"
+  resp=$(es POST /_security/api_key '{"name":"splunk-hec-e2e-targets","role_descriptors":{"writer":{"indices":[{"names":["logs-splunk.hec-*","logs-myapp-default","logs-splunk.*-default"],"privileges":["create_doc","auto_configure"]}]}}}')
+  key=$(jq -r '.encoded // empty' <<<"$resp" 2>/dev/null)
+  compose exec -T es bin/elasticsearch-keystore add -x -f splunk_hec.api_key <<<"$key" >/dev/null 2>&1
+  check "reload_secure_settings with a key for the other targets" "1/0" "$(es POST /_nodes/reload_secure_settings | jq -r '"\(._nodes.successful)/\(._nodes.failed)"')"
   hec /event -d '{"event":"e2e-target"}' >/dev/null
   check "event in logs-myapp-default" "e2e-target" "$(doc e2e-target logs-myapp-default | jq -r .message)"
   set_setting '"splunk_hec.target":"logs-splunk.hec-{sourcetype}"' >/dev/null
