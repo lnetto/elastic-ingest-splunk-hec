@@ -53,8 +53,8 @@ holds a token chooses the stream, and creates new ones, wherever the key allows.
 
 Create a token, or keep the one your senders already use with Splunk: Elasticsearch stores only its SHA-256, and
 the name becomes `splunk.token_name`. A token must be random, a UUID as below
-(122 random bits) or longer, never a word or a phrase: its SHA-256 can be read in the cluster settings, and a
-guessable token can be found from it.
+(122 random bits) or longer, never a word or a phrase: its SHA-256 is kept in the cluster state, and a
+guessable token can be found from it by anyone who gets to read it.
 
 ```bash
 TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())"); printf %s "$TOKEN" | sha256sum
@@ -107,7 +107,8 @@ use: query `splunk.fields.env: prod` in KQL or a `term` query. ES|QL returns it 
 
 | setting | default | |
 |---|---|---|
-| `splunk_hec.token_sha256` | — | allowed tokens, `name=<sha256>`; each `PUT` replaces the list |
+| `splunk_hec.token_sha256` | — | allowed tokens, `name=<sha256>`, or `name=<sha256>:<pattern>\|<pattern>` to limit where one writes (see Security); each `PUT` replaces the list |
+| `splunk_hec.trusted_proxies` | — | IP addresses and CIDR ranges of the proxies whose `X-Forwarded-For` is believed (see Security) |
 | `splunk_hec.target` | `logs-splunk.hec-default` | data stream; `{sourcetype}` / `{index}` placeholders |
 | `splunk_hec.envelope` | `keep` | `unwrap`: the plugin unwraps events itself (time, host, source, sourcetype, index, fields) |
 | `splunk_hec.metadata` | `minimal` | `full`: also record request details (id, node, sender address, user agent) |
@@ -137,7 +138,36 @@ PUT _cluster/settings
 {"persistent":{"splunk_hec.target":null}}
 ```
 
-`GET _cluster/settings?include_defaults&filter_path=*.splunk_hec*` shows them.
+`GET _cluster/settings?include_defaults&filter_path=*.splunk_hec*` shows them, all but `splunk_hec.token_sha256`.
+
+## Security
+
+* **Token fingerprints are not shown.** `splunk_hec.token_sha256` is left out of the cluster settings, node info
+  and cluster state APIs, and an update is logged without its values; only the answer to the `PUT` that sets it
+  repeats what was sent. Keep your own record of the list: each `PUT` replaces all of it.
+* **A token can be limited to some destinations.** After the fingerprint, `:` and one or more index patterns
+  (`*` wildcards) separated by `|`: `"web=<sha256>:logs-splunk.hec-web*|logs-web-default"`. The patterns are matched
+  against the data stream an event would be written to, which is `splunk_hec.target` with `{sourcetype}` and
+  `{index}` filled in (lowercase, other characters as `_`: sourcetype `Web:Access` is `web_access`). An event bound
+  elsewhere is refused with Splunk's code 7, `Incorrect index`, and its number; like any bad event it ends the
+  batch, and the events before it are indexed. An entry without a scope writes wherever the plugin's key can. A
+  scope narrows what one token can do; the key from Set up is still the outer limit.
+* **`X-Forwarded-For` is ignored** unless the request comes from an address in `splunk_hec.trusted_proxies`, since
+  any sender can write that header. The sender's address (`splunk.host` when an event names no host, and
+  `network.forwarded_ip` with `metadata: full`) is then the right-most entry that is not itself a trusted proxy;
+  otherwise it is the address that connected to Elasticsearch.
+
+```
+PUT _cluster/settings
+{"persistent":{"splunk_hec.trusted_proxies":["10.0.0.0/8","192.0.2.10"]}}
+```
+
+### Upgrading from 0.6.7
+
+`X-Forwarded-For` was believed from any client; it is now ignored until `splunk_hec.trusted_proxies` is set. Behind
+a proxy or load balancer (Elastic Cloud included), the sender's address becomes the proxy's until you list the
+proxy's addresses there, and `splunk.request.x_forwarded_for` is no longer recorded for other peers. Existing
+`splunk_hec.token_sha256` entries work unchanged, but the settings APIs no longer show them.
 
 ## Compatibility with Splunk
 

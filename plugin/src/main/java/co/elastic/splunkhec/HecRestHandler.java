@@ -8,7 +8,6 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
-import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
@@ -130,10 +129,13 @@ final class HecRestHandler implements RestHandler {
             return;
         }
         boolean raw = path.startsWith(BASE + "/raw");
-        String peer = directPeer(request), xff = request.header("X-Forwarded-For");
+        // X-Forwarded-For is a trusted proxy's word or nothing: from any other peer it is the sender's own text, and is
+        // neither used for the sender's address nor recorded
+        TrustedProxies proxies = svc.trustedProxies();
+        String peer = directPeer(request), xff = proxies.contains(peer) ? request.header("X-Forwarded-For") : null;
         String acked = ackChannel;
         HecIndexer.Request req = new HecIndexer.Request(UUID.randomUUID().toString(), System.currentTimeMillis(), svc.nodeName(),
-            clientAddress(xff, peer), peer, xff, raw ? "raw" : "event", reqChannel, request.header("User-Agent"), caller);
+            proxies.client(xff, peer), peer, xff, raw ? "raw" : "event", reqChannel, request.header("User-Agent"), caller);
         // Inflating and parsing a batch of up to 100 MB takes a while: not on the network thread, which serves other
         // connections too. The body is kept until it has been read.
         ReleasableBytesReference bytes = request.hasContent() ? request.content().retain() : ReleasableBytesReference.empty();
@@ -197,8 +199,22 @@ final class HecRestHandler implements RestHandler {
             } finally {
                 body.close();
             }
+            // A token limited to some destinations (splunk_hec.token_sha256): the first event bound for another one
+            // stops the batch like any other bad event. It is earlier than an event the parser refused, so it is the
+            // one named. The target is read once: what was checked is what is written, whatever the setting does meanwhile.
+            String target = svc.indexer.target();
+            int outside = HecIndexer.firstOutOfScope(events, req.caller(), target);
+            if (outside == 0) {
+                memory.close();
+                send(channel, HecService.INCORRECT_INDEX, Map.of("invalid-event-number", 0));
+                return;
+            }
+            if (outside > 0) {
+                events = new ArrayList<>(events.subList(0, outside));
+                rejected = new HecParser.Rejected(HecService.INCORRECT_INDEX, outside);
+            }
             HecParser.Rejected bad = rejected;
-            svc.indexer.index(events, req, ActionListener.runBefore(ActionListener.wrap(result -> {
+            svc.indexer.index(events, req, target, ActionListener.runBefore(ActionListener.wrap(result -> {
                 if (result.retryable()) {
                     send(channel, HecService.BUSY, Map.of());
                 } else if (result.firstFailed() >= 0) {
@@ -335,27 +351,7 @@ final class HecRestHandler implements RestHandler {
         return a != null && a.isBlank() == false ? a : b != null && b.isBlank() == false ? b : null;
     }
 
-    /**
-     * The sender's address: the last X-Forwarded-For entry when it is an IP address (proxies may add a port, or write
-     * "unknown"), else the direct peer. The last entry is the one the proxy in front of Elasticsearch added; earlier
-     * ones come from the sender and can say anything.
-     */
-    static String clientAddress(String xff, String peer) {
-        if (xff != null && xff.isBlank() == false) {
-            String last = xff.substring(xff.lastIndexOf(',') + 1).trim();
-            if (last.startsWith("[") && last.indexOf(']') > 0) {
-                last = last.substring(1, last.indexOf(']')); // [v6]:port
-            } else if (last.indexOf(':') > 0 && last.indexOf(':') == last.lastIndexOf(':')) {
-                last = last.substring(0, last.indexOf(':')); // v4:port
-            }
-            if (InetAddresses.isInetAddress(last)) {
-                return last;
-            }
-        }
-        return peer;
-    }
-
-    /** The direct TCP peer; on Elastic Cloud, the proxy. */
+    /** The direct TCP peer; behind a proxy or load balancer (Elastic Cloud), that proxy: see {@link TrustedProxies}. */
     static String directPeer(RestRequest request) {
         if (request.getHttpChannel() != null && request.getHttpChannel().getRemoteAddress() instanceof InetSocketAddress a) {
             return a.getAddress().getHostAddress();

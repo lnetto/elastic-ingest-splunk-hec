@@ -424,13 +424,79 @@ class HecParserTests {
     }
 
     @Test
-    void senderAddressIsTheEntryTheProxyAdded() {
-        assertEquals("203.0.113.9", HecRestHandler.clientAddress("1.2.3.4, 203.0.113.9", "10.0.0.1"));
-        assertEquals("203.0.113.9", HecRestHandler.clientAddress("203.0.113.9:5555", "10.0.0.1"));
-        assertEquals("2001:db8::1", HecRestHandler.clientAddress("[2001:db8::1]:443", "10.0.0.1"));
-        assertEquals("10.0.0.1", HecRestHandler.clientAddress("1.2.3.4, unknown", "10.0.0.1"));
-        assertEquals("10.0.0.1", HecRestHandler.clientAddress(null, "10.0.0.1"));
-        assertNull(HecRestHandler.clientAddress(null, null));
+    void forwardedForIsIgnoredUnlessThePeerIsATrustedProxy() {
+        // the default: no proxies, the header is whatever the sender wrote
+        assertEquals("10.0.0.1", TrustedProxies.NONE.client("203.0.113.9", "10.0.0.1"));
+        assertFalse(TrustedProxies.NONE.contains("10.0.0.1"));
+        assertTrue(HecSettings.TRUSTED_PROXIES.get(org.elasticsearch.common.settings.Settings.EMPTY).isEmpty());
+
+        TrustedProxies p = TrustedProxies.parse(List.of("10.0.0.0/8", " 192.0.2.7 ", "172.16.0.0/12", "2001:db8:ffff::/48"));
+        // a peer that isn't one of them can say anything
+        assertEquals("198.51.100.1", p.client("203.0.113.9", "198.51.100.1"));
+        // from a proxy: the entry it added
+        assertEquals("203.0.113.9", p.client("1.2.3.4, 203.0.113.9", "10.0.0.1"));
+        assertEquals("203.0.113.9", p.client("203.0.113.9:5555", "10.0.0.1"));
+        assertEquals("2001:db8::1", p.client("[2001:db8::1]:443", "10.0.0.1"));
+        assertEquals("2001:db8::1", p.client("2001:db8::1", "2001:db8:ffff::2"));
+        // through several proxies: the right-most entry that is not a proxy; what is left of it is the sender's text
+        assertEquals("203.0.113.9", p.client("1.2.3.4, 203.0.113.9, 10.1.2.3,192.0.2.7 , [2001:db8:ffff::9]:80", "10.0.0.1"));
+        assertEquals("203.0.113.9", p.client("10.9.9.9, 203.0.113.9, 172.31.255.255", "10.0.0.1"));
+        // nothing but proxies, nothing at all, or something that isn't an address: the peer
+        assertEquals("10.0.0.1", p.client("10.0.0.2, 192.0.2.7", "10.0.0.1"));
+        assertEquals("10.0.0.1", p.client("1.2.3.4, unknown", "10.0.0.1"));
+        assertEquals("10.0.0.1", p.client("1.2.3.4, 203.0.113.9, unknown, 10.0.0.2", "10.0.0.1"));
+        assertEquals("10.0.0.1", p.client(null, "10.0.0.1"));
+        assertEquals("10.0.0.1", p.client("", "10.0.0.1"));
+        assertNull(p.client("203.0.113.9", null));
+        assertNull(TrustedProxies.NONE.client(null, null));
+
+        // ranges, also ones that don't end on a byte
+        assertTrue(p.contains("172.16.0.0"));
+        assertTrue(p.contains("172.31.255.255"));
+        assertFalse(p.contains("172.32.0.0"));
+        assertFalse(p.contains("172.15.255.255"));
+        assertFalse(p.contains("192.0.2.8"));
+        assertTrue(p.contains("2001:db8:ffff:1::1"));
+        assertFalse(p.contains("2001:db8:fffe::1"));
+        assertTrue(p.contains("::ffff:10.1.2.3"));   // an IPv4 peer as a dual-stack socket may report it
+        assertTrue(TrustedProxies.parse(List.of("fe80::/10")).contains("fe80::1%eth0"));
+        assertTrue(TrustedProxies.parse(List.of("0.0.0.0/0")).contains("203.0.113.9"));
+        assertFalse(TrustedProxies.parse(List.of("0.0.0.0/0")).contains("2001:db8::1"));
+
+        // a hostile header or peer is never an exception
+        for (String junk : List.of(",", ",,,", " , ", "[", "[]", "[]:", "]:[", ":", "::::", ":80", "%", "%eth0", "1.2.3.4%", "a".repeat(5000),
+            "999.999.999.999", "1.2.3", "0x7f.1", "[::1", "::1]", "\u0000", "10.0.0.2,", ",10.0.0.2", "10.0.0.2,,10.0.0.3", "::ffff:999.1.1.1", "1.2.3.4/8")) {
+            assertEquals("10.0.0.1", p.client(junk, "10.0.0.1"), junk);
+            assertEquals(junk, p.client("203.0.113.9", junk), junk);
+            assertFalse(p.contains(junk), junk);
+        }
+        // an address with something after it is not passed on as the sender's
+        assertEquals("10.0.0.1", p.client("203.0.113.9%", "10.0.0.1"));
+        assertEquals("10.0.0.1", p.client("fe80::1%eth0", "10.0.0.1"));
+        assertEquals("203.0.113.9", p.client("203.0.113.9:", "10.0.0.1"));
+    }
+
+    @Test
+    void trustedProxiesAreAddressesOrRanges() {
+        TrustedProxies.validate(List.of());
+        TrustedProxies.validate(List.of("10.0.0.5", "10.0.0.0/8", "0.0.0.0/0", "10.0.0.0/32", "2001:db8::/32", "::1", "::/0", "::1/128"));
+        List<String> bad = List.of("", "proxy.example.com", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/-1", "10.0.0.0/8/8", "10.0.0/8", "::/129", "/8", "10.0.0.0/08x",
+            "10.0.0.0/0008", "10.0.0.1-10.0.0.9", "*");
+        for (String entry : bad) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TrustedProxies.validate(List.of("10.0.0.1", entry)), entry);
+            assertTrue(e.getMessage().contains("entry 2"), e.getMessage());
+        }
+        // validated as part of the setting, so a bad elasticsearch.yml or PUT _cluster/settings is refused
+        org.elasticsearch.common.settings.Settings s = org.elasticsearch.common.settings.Settings.builder()
+            .putList("splunk_hec.trusted_proxies", "10.0.0.0/8", "nope").build();
+        assertThrows(IllegalArgumentException.class, () -> HecSettings.TRUSTED_PROXIES.get(s));
+        assertTrue(HecSettings.TRUSTED_PROXIES.isDynamic());
+        HecService svc = new HecService(null, "n1", false);
+        assertEquals("10.0.0.1", svc.trustedProxies().client("203.0.113.9", "10.0.0.1"));
+        svc.setTrustedProxies(List.of("10.0.0.0/8"));
+        assertEquals("203.0.113.9", svc.trustedProxies().client("203.0.113.9", "10.0.0.1"));
+        svc.setTrustedProxies(List.of());
+        assertEquals("10.0.0.1", svc.trustedProxies().client("203.0.113.9", "10.0.0.1"));
     }
 
     @Test
@@ -595,5 +661,121 @@ class HecParserTests {
                 assertFalse(String.valueOf(t.getMessage()).contains(secret.replace("=", "")), String.valueOf(t.getMessage()));
             }
         }
+    }
+
+    @Test
+    void tokenCanBeLimitedToSomeDestinations() throws Exception {
+        HecService svc = new HecService(null, "n1", false);
+        String app = "11111111-2222-3333-4444-555555555555", ops = "66666666-7777-8888-9999-000000000000", old = "an-old-token";
+        svc.tokens.set(List.of("app-team=" + HecService.sha256(app) + ":logs-splunk.hec-app_*|logs-app-default",
+            HecService.sha256(ops).toUpperCase(java.util.Locale.ROOT) + " : logs-ops-* ", "legacy=" + HecService.sha256(old), HecService.sha256("unnamed")));
+
+        HecService.Caller a = svc.authenticate("Splunk " + app, null);
+        assertEquals("app-team", a.name());
+        assertEquals(HecService.sha256(app), a.sha256());
+        assertEquals(List.of("logs-splunk.hec-app_*", "logs-app-default"), a.scope());
+        assertTrue(a.allows("logs-splunk.hec-app_web"));
+        assertTrue(a.allows("logs-app-default"));
+        assertFalse(a.allows("logs-app-default2"));
+        assertFalse(a.allows("logs-splunk.hec-default"));
+        assertFalse(a.allows("xlogs-splunk.hec-app_web"));
+        HecService.Caller o = svc.authenticate("Splunk " + ops, null);
+        assertEquals("", o.name());
+        assertTrue(o.allows("logs-ops-x"));
+        assertFalse(o.allows("logs-app-default"));
+        // entries without a scope are what they were: the token writes wherever the plugin's key can
+        HecService.Caller l = svc.authenticate("Splunk " + old, null);
+        assertEquals("legacy", l.name());
+        assertTrue(l.scope().isEmpty());
+        assertTrue(l.allows("anything"));
+        assertEquals("", svc.authenticate("Splunk unnamed", null).name());
+        assertEquals(4, assertThrows(HecParser.Rejected.class, () -> svc.authenticate("Splunk nope", null)).outcome.code());
+        // a fingerprint is not a token
+        assertEquals(4, assertThrows(HecParser.Rejected.class, () -> svc.authenticate("Splunk " + HecService.sha256(app), null)).outcome.code());
+
+        // the same token twice: as before when neither is limited (the last name counts), refused when one is
+        svc.tokens.set(List.of("one=" + HecService.sha256(app), "two=" + HecService.sha256(app)));
+        assertEquals("two", svc.authenticate("Splunk " + app, null).name());
+        IllegalArgumentException dup = assertThrows(IllegalArgumentException.class,
+            () -> TokenRegistry.validate(List.of(HecService.sha256(app), "x=" + HecService.sha256(ops), "y=" + HecService.sha256(app) + ":logs-*")));
+        assertTrue(dup.getMessage().contains("entries 1 and 3"), dup.getMessage());
+        // a refused update leaves the tokens as they were
+        assertThrows(IllegalArgumentException.class, () -> svc.tokens.set(List.of(HecService.sha256(app) + ":")));
+        assertEquals("two", svc.authenticate("Splunk " + app, null).name());
+    }
+
+    @Test
+    void badScopeIsNamedByItsPositionNotEchoed() {
+        String sha = HecService.sha256("a-token");
+        // empty (not "everything"), uppercase, a comma for the separator, an empty pattern, characters no index name has
+        for (String scope : List.of("", " ", "Logs-*", "logs-a,logs-b", "logs-a||logs-b", "logs-a|", "logs a", "logs-{index}", "logs:a", "a".repeat(256))) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TokenRegistry.validate(List.of(sha, "app=" + sha + ":" + scope)), scope);
+            assertTrue(e.getMessage().contains("scope of entry 2"), e.getMessage());
+            assertFalse(scope.length() > 2 && e.getMessage().contains(scope), e.getMessage());
+        }
+        // a token with a ':' in it, pasted where the fingerprint belongs, reads as a scope: not echoed either
+        for (String secret : List.of("s3cr3t:plaintext-token", "app=s3cr3t:plaintext-token", sha + ":s3cr3t/Plaintext")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TokenRegistry.validate(List.of(sha, secret)));
+            assertTrue(e.getMessage().contains("entry 2"), e.getMessage());
+            assertFalse(e.getMessage().contains("s3cr3t") || e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("plaintext"), e.getMessage());
+        }
+        // why the separator is '|': given as one string (an environment variable), a list setting is split at commas
+        org.elasticsearch.common.settings.Settings commas = org.elasticsearch.common.settings.Settings.builder()
+            .put("splunk_hec.token_sha256", sha + ":logs-a,logs-b").build();
+        assertEquals(2, commas.getAsList("splunk_hec.token_sha256").size());
+        assertThrows(IllegalArgumentException.class, () -> HecSettings.TOKEN_SHA256.get(commas));
+        org.elasticsearch.common.settings.Settings bars = org.elasticsearch.common.settings.Settings.builder()
+            .put("splunk_hec.token_sha256", "a=" + sha + ":logs-a|logs-b").build();
+        assertEquals(List.of("a=" + sha + ":logs-a|logs-b"), HecSettings.TOKEN_SHA256.get(bars));
+    }
+
+    @Test
+    void eventOutsideTheTokensScopeIsNamed() {
+        HecService.Caller scoped = new HecService.Caller("sha", "t", List.of("logs-splunk.hec-web*", "logs-*-idx_a"));
+        HecService.Caller free = new HecService.Caller("sha", "t");
+        java.util.function.BiFunction<String, String, HecParser.HecEvent> ev = (sourcetype, index) ->
+            new HecParser.HecEvent("e", null, null, null, sourcetype, index, Map.of());
+        List<HecParser.HecEvent> events = List.of(ev.apply("web:access", null), ev.apply("WEB", "x"), ev.apply("db", "x"), ev.apply("web", "x"));
+
+        // the destination is the resolved name: lowercase, ':' as '_'
+        assertEquals("logs-splunk.hec-web_access", HecIndexer.resolveTarget("logs-splunk.hec-{sourcetype}", events.get(0)));
+        assertEquals(2, HecIndexer.firstOutOfScope(events, scoped, "logs-splunk.hec-{sourcetype}"));
+        assertEquals(-1, HecIndexer.firstOutOfScope(events.subList(0, 2), scoped, "logs-splunk.hec-{sourcetype}"));
+        assertEquals(-1, HecIndexer.firstOutOfScope(events, free, "logs-splunk.hec-{sourcetype}"));
+        // {index}: an event without one goes to "unknown"; no sourcetype is Splunk's httpevent
+        assertEquals(0, HecIndexer.firstOutOfScope(events, scoped, "logs-{sourcetype}-{index}"));
+        assertEquals(-1, HecIndexer.firstOutOfScope(List.of(ev.apply("s", "idx_a"), ev.apply(null, "IDX_A")), scoped, "logs-{sourcetype}-{index}"));
+        assertEquals(1, HecIndexer.firstOutOfScope(List.of(ev.apply("web", null), ev.apply(null, null)), scoped, "logs-splunk.hec-{sourcetype}"));
+        // one destination for everything: all of the batch or none of it
+        assertEquals(0, HecIndexer.firstOutOfScope(events, scoped, "logs-splunk.hec-default"));
+        assertEquals(-1, HecIndexer.firstOutOfScope(events, scoped, "logs-splunk.hec-web"));
+        assertEquals(-1, HecIndexer.firstOutOfScope(List.of(), scoped, "logs-splunk.hec-default"));
+        // what the sender is told: Splunk's code for an index the token may not write to
+        assertEquals("{\"text\":\"Incorrect index\",\"code\":7,\"invalid-event-number\":2}",
+            HecService.INCORRECT_INDEX.json(Map.of("invalid-event-number", 2)));
+        assertEquals(400, HecService.INCORRECT_INDEX.status());
+    }
+
+    @Test
+    void tokenFingerprintsAreNotShownBySettingsApis() {
+        assertTrue(HecSettings.TOKEN_SHA256.isFiltered());
+        assertTrue(HecSettings.TOKEN_SHA256.isDynamic());
+        org.elasticsearch.common.logging.LogConfigurator.configureESLogging();
+        // as a node registers them: the combination of properties is accepted, and the filter takes the fingerprints out
+        org.elasticsearch.common.settings.SettingsModule module = new org.elasticsearch.common.settings.SettingsModule(
+            org.elasticsearch.common.settings.Settings.EMPTY, HecSettings.all(), List.of());
+        org.elasticsearch.common.settings.Settings shown = module.getSettingsFilter().filter(org.elasticsearch.common.settings.Settings.builder()
+            .putList("splunk_hec.token_sha256", "app=" + HecService.sha256("a-token") + ":logs-*")
+            .putList("splunk_hec.trusted_proxies", "10.0.0.0/8")
+            .put("splunk_hec.target", "logs-myapp-default").build());
+        assertEquals(java.util.Set.of("splunk_hec.trusted_proxies", "splunk_hec.target"), shown.keySet());
+        // still a dynamic cluster setting: an update reaches the plugin
+        org.elasticsearch.common.settings.ClusterSettings cs = new org.elasticsearch.common.settings.ClusterSettings(
+            org.elasticsearch.common.settings.Settings.EMPTY, java.util.Set.of(HecSettings.TOKEN_SHA256));
+        TokenRegistry tokens = new TokenRegistry();
+        cs.addSettingsUpdateConsumer(HecSettings.TOKEN_SHA256, tokens::set, TokenRegistry::validate);
+        cs.applySettings(org.elasticsearch.common.settings.Settings.builder()
+            .putList("splunk_hec.token_sha256", "app=" + HecService.sha256("a-token") + ":logs-*").build());
+        assertEquals(List.of("logs-*"), tokens.match(HecService.sha256("a-token")).scope());
     }
 }

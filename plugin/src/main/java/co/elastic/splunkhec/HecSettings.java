@@ -14,13 +14,27 @@ public final class HecSettings {
     private HecSettings() {}
 
     /**
-     * Allowed HEC tokens as SHA-256 fingerprints, optionally named: "app-team=<sha256 hex>". Validated here, as part of
-     * the setting: an update consumer's validator fails inside Elasticsearch's "illegal value can't update [key] from
-     * [old] to [new]", which would answer a mistakenly pasted token back.
+     * Allowed HEC tokens as SHA-256 fingerprints, optionally named, "app-team=<sha256 hex>", and optionally limited to
+     * the destinations that match some index patterns, "<sha256 hex>:logs-a-*|logs-b-*" (TokenRegistry). Validated
+     * here, as part of the setting: an update consumer's validator fails inside Elasticsearch's "illegal value can't
+     * update [key] from [old] to [new]", which would answer a mistakenly pasted token back. Filtered: the settings
+     * APIs (cluster settings, node info, cluster state) don't show it, and an update is logged without its values.
      */
     public static final Setting<List<String>> TOKEN_SHA256 = Setting.stringListSetting(
         "splunk_hec.token_sha256",
         TokenRegistry::validate,
+        Property.NodeScope,
+        Property.Dynamic,
+        Property.Filtered
+    );
+
+    /**
+     * Proxies and load balancers in front of Elasticsearch, as IP addresses or CIDR ranges: X-Forwarded-For counts
+     * only on a request that comes from one of them. Empty: the header is ignored, and the sender is the direct peer.
+     */
+    public static final Setting<List<String>> TRUSTED_PROXIES = Setting.stringListSetting(
+        "splunk_hec.trusted_proxies",
+        TrustedProxies::validate,
         Property.NodeScope,
         Property.Dynamic
     );
@@ -107,6 +121,6 @@ public final class HecSettings {
     }
 
     public static List<Setting<?>> all() {
-        return List.of(TOKEN_SHA256, TARGET, QUERY_STRING_AUTH, ACK, API_KEY, TEMPLATES_ENABLED, ENVELOPE, METADATA);
+        return List.of(TOKEN_SHA256, TRUSTED_PROXIES, TARGET, QUERY_STRING_AUTH, ACK, API_KEY, TEMPLATES_ENABLED, ENVELOPE, METADATA);
     }
 }

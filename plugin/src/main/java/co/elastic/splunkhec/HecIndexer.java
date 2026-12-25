@@ -121,9 +121,14 @@ final class HecIndexer {
     }
 
     void index(List<HecParser.HecEvent> events, Request req, ActionListener<Result> listener) {
+        index(events, req, target, listener);
+    }
+
+    /** {@code target}: splunk_hec.target as {@link #target()} gave it, when the caller has checked the events against it. */
+    void index(List<HecParser.HecEvent> events, Request req, String target, ActionListener<Result> listener) {
         String auth = authorization;
         if (security == false) {
-            indexFrom(events, 0, null, req, null, Result.NONE, listener);
+            indexFrom(events, 0, null, req, target, null, Result.NONE, listener);
             return;
         }
         if (auth == null) {
@@ -131,17 +136,17 @@ final class HecIndexer {
             listener.onResponse(new Result(0, events.size(), true, -1));
             return;
         }
-        indexFrom(events, 0, null, req, auth, Result.NONE, listener);
+        indexFrom(events, 0, null, req, target, auth, Result.NONE, listener);
     }
 
     /**
      * Indexes the batch from event {@code start} on, slice by slice. {@code rest}: the documents of that event that the
      * slice before had no room for (a metric event's documents can span slices), or null to start with the whole event.
      */
-    private void indexFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
-                           Result before, ActionListener<Result> listener) {
+    private void indexFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String target,
+                           String auth, Result before, ActionListener<Result> listener) {
         if (auth == null) {
-            bulkFrom(events, start, rest, req, null, before, listener);
+            bulkFrom(events, start, rest, req, target, null, before, listener);
             return;
         }
         Result notIndexed = new Result(before.indexed(), before.failed() + events.size() - start, true, before.firstFailed());
@@ -153,7 +158,7 @@ final class HecIndexer {
             threadContext.putHeader("Authorization", auth);
             client.execute(AuthenticateAction.INSTANCE, AuthenticateRequest.INSTANCE, ActionListener.wrap(r -> {
                 if (r.authentication().isApiKey()) {
-                    bulkFrom(events, start, rest, req, auth, before, listener);
+                    bulkFrom(events, start, rest, req, target, auth, before, listener);
                 } else {
                     keyProblem("authenticates as [" + r.authentication().getEffectiveSubject().getUser().principal() + "], not as an API key",
                         null);
@@ -177,8 +182,8 @@ final class HecIndexer {
     }
 
     /** One slice as a bulk request, then {@link #indexFrom} for what is left. */
-    private void bulkFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
-                          Result before, ActionListener<Result> listener) {
+    private void bulkFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String target,
+                          String auth, Result before, ActionListener<Result> listener) {
         BulkRequest bulk = new BulkRequest();
         boolean minimal = this.minimal;
         // event number of each bulk item: a metric event can be several documents
@@ -191,7 +196,7 @@ final class HecIndexer {
             if (docs == null) {
                 docs = toSources(e, req, minimal).iterator();
             }
-            bulk.add(new IndexRequest(resolveTarget(e)).opType(DocWriteRequest.OpType.CREATE).source(docs.next()));
+            bulk.add(new IndexRequest(resolveTarget(target, e)).opType(DocWriteRequest.OpType.CREATE).source(docs.next()));
             eventOf.add(next);
             if (docs.hasNext() == false) {
                 events.set(next++, null);  // the documents hold it now; let the parsed event go
@@ -208,7 +213,7 @@ final class HecIndexer {
             client.bulk(bulk, ActionListener.wrap(r -> {
                 Result sum = before.then(summarize(r, eventOf));
                 if (end < events.size() && sum.retryable() == false) {
-                    indexFrom(events, end, unsent, req, auth, sum, listener);
+                    indexFrom(events, end, unsent, req, target, auth, sum, listener);
                 } else {
                     // a retryable failure stops the batch: the sender resends all of it
                     int skipped = events.size() - end;
@@ -276,12 +281,36 @@ final class HecIndexer {
             || st == RestStatus.INTERNAL_SERVER_ERROR;
     }
 
-    String resolveTarget(HecParser.HecEvent e) {
-        String t = this.target;
-        if (t.indexOf('{') < 0) {
-            return t;
+    /** splunk_hec.target as it is now, placeholders and all. */
+    String target() {
+        return target;
+    }
+
+    /** Where {@code e} is written: {@code target} with its placeholders filled in from the event. */
+    static String resolveTarget(String target, HecParser.HecEvent e) {
+        if (target.indexOf('{') < 0) {
+            return target;
         }
-        return t.replace("{index}", sanitize(e.index())).replace("{sourcetype}", sanitize(sourcetype(e)));
+        return target.replace("{index}", sanitize(e.index())).replace("{sourcetype}", sanitize(sourcetype(e)));
+    }
+
+    /**
+     * 0-based number of the first event whose destination the caller's token may not write to, or -1. The destination
+     * is the resolved name, after {@link #sanitize}: what the token's patterns are written against.
+     */
+    static int firstOutOfScope(List<HecParser.HecEvent> events, HecService.Caller caller, String target) {
+        if (caller.scope().isEmpty() || events.isEmpty()) {
+            return -1;
+        }
+        if (target.indexOf('{') < 0) {
+            return caller.allows(target) ? -1 : 0;  // one destination for every event
+        }
+        for (int i = 0; i < events.size(); i++) {
+            if (caller.allows(resolveTarget(target, events.get(i))) == false) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** Longest name part: two of them still fit Elasticsearch's 255-byte limit on backing index names. */

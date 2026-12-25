@@ -2,12 +2,14 @@ package co.elastic.splunkhec;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.regex.Regex;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -33,6 +35,7 @@ final class HecService {
     static final Outcome BAD_TOKEN = new Outcome(403, 4, "Invalid token");
     static final Outcome NO_DATA = new Outcome(400, 5, "No data");
     static final Outcome INVALID_FORMAT = new Outcome(400, 6, "Invalid data format");
+    static final Outcome INCORRECT_INDEX = new Outcome(400, 7, "Incorrect index");
     static final Outcome INTERNAL = new Outcome(500, 8, "Internal server error");
     static final Outcome BUSY = new Outcome(503, 9, "Server is busy");
     static final Outcome NO_CHANNEL = new Outcome(400, 10, "Data channel is missing");
@@ -44,8 +47,28 @@ final class HecService {
     static final Outcome QUERY_AUTH_DISABLED = new Outcome(400, 16, "Query string authorization is not enabled");
     static final Outcome HEALTHY = new Outcome(200, 17, "HEC is healthy");
 
-    /** The caller's token: its fingerprint and the name it was given ("" when unnamed). */
-    record Caller(String sha256, String name) {}
+    /**
+     * The caller's token: its fingerprint, the name it was given ("" when unnamed), and the index patterns it may
+     * write to (empty: wherever the plugin's key can).
+     */
+    record Caller(String sha256, String name, List<String> scope) {
+        Caller(String sha256, String name) {
+            this(sha256, name, List.of());
+        }
+
+        /** Whether this token may write to {@code target}, an index or data stream name. */
+        boolean allows(String target) {
+            if (scope.isEmpty()) {
+                return true;
+            }
+            for (String pattern : scope) {
+                if (Regex.simpleMatch(pattern, target)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
 
     final TokenRegistry tokens = new TokenRegistry();
     final HecIndexer indexer;
@@ -53,6 +76,7 @@ final class HecService {
     private volatile boolean queryStringAuth;
     private volatile boolean ack;
     private volatile boolean keepEnvelope = true;
+    private volatile TrustedProxies trustedProxies = TrustedProxies.NONE;
     /**
      * Ack ids. A response is only sent once its events are indexed, so every id handed out is already acked, and /ack
      * answers true for any id: that holds on whichever node a load balancer sends the query to.
@@ -85,6 +109,14 @@ final class HecService {
 
     boolean keepEnvelope() {
         return keepEnvelope;
+    }
+
+    void setTrustedProxies(List<String> entries) {
+        this.trustedProxies = TrustedProxies.parse(entries);
+    }
+
+    TrustedProxies trustedProxies() {
+        return trustedProxies;
     }
 
     long nextAckId() {
@@ -128,11 +160,12 @@ final class HecService {
         if (token == null || token.isEmpty()) {
             throw new HecParser.Rejected(NO_TOKEN, -1);
         }
-        String name = tokens.match(token);
-        if (name == null) {
+        String sha256 = sha256(token);
+        TokenRegistry.Token allowed = tokens.match(sha256);
+        if (allowed == null) {
             throw new HecParser.Rejected(BAD_TOKEN, -1);
         }
-        return new Caller(sha256(token), name);
+        return new Caller(sha256, allowed.name(), allowed.scope());
     }
 
     static String sha256(String s) {
