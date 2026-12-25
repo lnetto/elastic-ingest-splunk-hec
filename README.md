@@ -44,11 +44,17 @@ Give the plugin a key to write with, and store its `encoded` value in the keysto
 
 ```
 POST _security/api_key
-{"name":"splunk-hec","role_descriptors":{"writer":{"indices":[{"names":["logs-*-*"],"privileges":["create_doc","auto_configure"]}]}}}
+{"name":"splunk-hec","role_descriptors":{"writer":{"indices":[{"names":["logs-splunk.hec-*"],"privileges":["create_doc","auto_configure"]}]}}}
 ```
 
+The key can write to the plugin's own streams and nothing else. If you change `splunk_hec.target`, give the key
+the new target's pattern, as narrow as the target: with a `{sourcetype}` or `{index}` placeholder, anyone who
+holds a token chooses the stream, and creates new ones, wherever the key allows.
+
 Create a token, or keep the one your senders already use with Splunk: Elasticsearch stores only its SHA-256, and
-the name becomes `splunk.token_name`:
+the name becomes `splunk.token_name`. A token must be random, a UUID as below
+(122 random bits) or longer, never a word or a phrase: its SHA-256 can be read in the cluster settings, and a
+guessable token can be found from it.
 
 ```bash
 TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())"); printf %s "$TOKEN" | sha256sum
@@ -114,7 +120,9 @@ All but the keystore entry are cluster settings: change one at any time, no rest
 The plugin's index template (flattened `splunk.fields`, the default pipeline) covers `logs-splunk.hec-*`. For one
 stream per sourcetype keep it by putting the placeholder in the namespace, `logs-splunk.hec-{sourcetype}`. A
 target outside `logs-splunk.hec-*`, such as `logs-splunk.{sourcetype}-default`, gets Elasticsearch's built-in
-`logs` template instead, and of the `@custom` pipelines only `logs@custom` runs.
+`logs` template instead, and of the `@custom` pipelines only `logs@custom` runs. The key from Set up covers
+`logs-splunk.hec-*`; such a target needs `logs-splunk.*-default` in the key's `names`, and the one below
+`logs-myapp-default`.
 
 An event Elasticsearch rejects (your pipeline fails, a mapping conflict) is answered `Success` like Splunk's
 indexed events and lands in the stream's failure store, `logs-splunk.hec-default::failures` (on by default for
