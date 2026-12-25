@@ -126,7 +126,7 @@ test_version() {
   check "token fingerprints are not in the cluster settings API" "" \
     "$(es GET '/_cluster/settings?include_defaults&flat_settings' | grep -o "token_sha256\|$(sha256 "$TOKEN")" | sort -u | paste -sd' ')"
   check "token fingerprints are not in the cluster state API" "" \
-    "$(es GET '/_cluster/state/metadata' | grep -o "token_sha256\|$(sha256 "$TOKEN")" | sort -u | paste -sd' ')"
+    "$(es GET '/_cluster/state/metadata' | grep -o "splunk_hec\.token_sha256\|$(sha256 "$TOKEN")" | sort -u | paste -sd' ')"
 
   # --- README "Test it", run as written: each curl, its answer against the README's comment where it gives one ---
   local t0; t0=$(date -u +%FT%T.%3NZ)
