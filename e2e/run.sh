@@ -122,6 +122,11 @@ test_version() {
   check "reload_secure_settings" "1/0" "$(es POST /_nodes/reload_secure_settings | jq -r '"\(._nodes.successful)/\(._nodes.failed)"')"
   TOKEN=$(uuid)
   check "README token setting" "true" "$(es PUT /_cluster/settings "$(readme_body 'PUT _cluster/settings' | sed "s/<sha256>/$(sha256 "$TOKEN")/")" | jq -r '.acknowledged // .')"
+  # README "Security": the setting is filtered, so neither its name nor the fingerprint comes back
+  check "token fingerprints are not in the cluster settings API" "" \
+    "$(es GET '/_cluster/settings?include_defaults&flat_settings' | grep -o "token_sha256\|$(sha256 "$TOKEN")" | sort -u | paste -sd' ')"
+  check "token fingerprints are not in the cluster state API" "" \
+    "$(es GET '/_cluster/state/metadata' | grep -o "token_sha256\|$(sha256 "$TOKEN")" | sort -u | paste -sd' ')"
 
   # --- README "Test it", run as written: each curl, its answer against the README's comment where it gives one ---
   local t0; t0=$(date -u +%FT%T.%3NZ)
@@ -281,6 +286,23 @@ EOF
   d=$(doc e2e-full)
   check "metadata full: request id, node, address, user agent" "true true true e2e-agent/1.0" \
     "$(jq -r '"\(.splunk.request.id != null) \(.splunk.request.node != null) \(.network.forwarded_ip != null) \(.user_agent.original)"' <<<"$d")"
+  # --- X-Forwarded-For (README "Security"), metadata still full: ignored unless the peer is a trusted proxy ---
+  hec /event -H 'X-Forwarded-For: 203.0.113.77' -d '{"event":"e2e-xff-default"}' >/dev/null
+  d=$(doc e2e-xff-default)
+  check "X-Forwarded-For ignored by default: the sender is the peer, the header is not recorded" "true true null" \
+    "$(jq -r '"\(.splunk.request.remote_address != null and .network.forwarded_ip == .splunk.request.remote_address) \(.splunk.host == .splunk.request.remote_address) \(.splunk.request.x_forwarded_for)"' <<<"$d")"
+  # the peer here is Docker's side of the published port: some private address
+  check "trusted_proxies: the private ranges" "true" \
+    "$(set_setting '"splunk_hec.trusted_proxies":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","::1","fc00::/7"]')"
+  hec /event -H 'X-Forwarded-For: 198.51.100.7, 203.0.113.77, 10.1.2.3' -d '{"event":"e2e-xff-trusted"}' >/dev/null
+  d=$(doc e2e-xff-trusted)
+  check "X-Forwarded-For from a trusted proxy: the right-most entry that is not a proxy" "203.0.113.77 203.0.113.77 198.51.100.7, 203.0.113.77, 10.1.2.3" \
+    "$(jq -r '"\(.network.forwarded_ip) \(.splunk.host) \(.splunk.request.x_forwarded_for)"' <<<"$d")"
+  check "an invalid trusted_proxies is refused" "400" \
+    "$(es PUT /_cluster/settings '{"persistent":{"splunk_hec.trusted_proxies":["10.0.0.0/8","proxy.example.com"]}}' -o /dev/null -w '%{http_code}')"
+  set_setting '"splunk_hec.trusted_proxies":null' >/dev/null
+  hec /event -H 'X-Forwarded-For: 203.0.113.77' -d '{"event":"e2e-xff-reset"}' >/dev/null
+  check "trusted_proxies null: ignored again" "true" "$(doc e2e-xff-reset | jq -r '.network.forwarded_ip == .splunk.request.remote_address')"
   set_setting '"splunk_hec.metadata":null' >/dev/null
 
   # --- custom pipeline and the failure store (README "Settings") ---
@@ -314,6 +336,25 @@ EOF
   hec '/raw?sourcetype=e2e.st' --data-binary 'e2e-target-st' >/dev/null
   check "target logs-splunk.hec-{sourcetype}: the plugin's template" "logs-splunk.hec@template" \
     "$(es GET /_data_stream/logs-splunk.hec-e2e.st | jq -r '.data_streams[0].template')"
+
+  # --- a token limited to some destinations (README "Security"); target still logs-splunk.hec-{sourcetype}, envelope unwrap ---
+  local scoped; scoped=$(uuid)
+  check "token_sha256 with a scoped token" "true" \
+    "$(set_setting "\"splunk_hec.token_sha256\":[\"my-app=$(sha256 "$TOKEN")\",\"e2e-scoped=$(sha256 "$scoped"):logs-splunk.hec-e2e.in*|logs-nowhere-default\"]")"
+  check "scoped token, destination in its scope: accepted" '200 {"text":"Success","code":0}' \
+    "$(TOKEN=$scoped hec '/raw?sourcetype=e2e.in' --data-binary 'e2e-scope-raw')"
+  check "scoped token: the event is in logs-splunk.hec-e2e.in" "e2e-scoped" "$(doc e2e-scope-raw logs-splunk.hec-e2e.in | jq -r .splunk.token_name)"
+  check "scoped token, destination outside its scope: code 7" '400 {"text":"Incorrect index","code":7,"invalid-event-number":0}' \
+    "$(TOKEN=$scoped hec '/raw?sourcetype=e2e.out' --data-binary 'e2e-scope-refused')"
+  check "scoped token, batch with an event outside its scope: code 7 with its number" '400 {"text":"Incorrect index","code":7,"invalid-event-number":1}' \
+    "$(TOKEN=$scoped hec /event -d '{"event":"e2e-scope-a","sourcetype":"e2e.in"}{"event":"e2e-scope-b","sourcetype":"e2e.out"}{"event":"e2e-scope-c","sourcetype":"e2e.in"}')"
+  check "scoped token: the event before the refused one is indexed, the one after is not" '["e2e-scope-raw","e2e-scope-a"]' \
+    "$(docs logs-splunk.hec-e2e.in | jq -c '[.[].message]')"
+  check "a token without a scope still writes there" '200 {"text":"Success","code":0}' "$(hec '/raw?sourcetype=e2e.out' --data-binary 'e2e-scope-free')"
+  check "scoped token: nothing of its own outside its scope" '["e2e-scope-free"]' "$(docs logs-splunk.hec-e2e.out | jq -c '[.[].message]')"
+  resp=$(es PUT /_cluster/settings "{\"persistent\":{\"splunk_hec.token_sha256\":[\"my-app=$(sha256 "$TOKEN")\",\"$(sha256 "$scoped"):E2E-Bad-Scope\"]}}" -w ' %{http_code}')
+  check "a bad scope is refused, by the entry's position" "~entry 2.* 400$" "$(tr -d '\n' <<<"$resp")"
+  check "a bad scope is not echoed" "0" "$(grep -c 'E2E-Bad-Scope' <<<"$resp")"
   set_setting '"splunk_hec.target":"logs-splunk.{sourcetype}-default"' >/dev/null
   hec '/raw?sourcetype=e2e.st' --data-binary 'e2e-target-st2' >/dev/null
   check "target logs-splunk.{sourcetype}-default: Elasticsearch's logs template" "logs" \
@@ -322,7 +363,8 @@ EOF
   set_setting '"splunk_hec.target":null' >/dev/null
   hec /event -d '{"event":"e2e-target-back"}' >/dev/null
   check "target null: back to logs-splunk.hec-default" "e2e-target-back" "$(doc e2e-target-back | jq -r .message)"
-  check "settings listed with include_defaults" "ack envelope metadata query_string_auth target templates token_sha256" \
+  # all but token_sha256, which is filtered
+  check "settings listed with include_defaults" "ack envelope metadata query_string_auth target templates trusted_proxies" \
     "$(es GET '/_cluster/settings?include_defaults&filter_path=*.splunk_hec*&flat_settings' | jq -r '[.[] | keys[] | sub("^splunk_hec\\."; "") | select(startswith("template.") | not)] | unique | join(" ")' | sed 's/templates\.enabled/templates/')"
 }
 

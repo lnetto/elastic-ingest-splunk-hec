@@ -40,10 +40,12 @@ public class SplunkHecPlugin extends Plugin implements ActionPlugin, ReloadableP
         svc.tokens.set(HecSettings.TOKEN_SHA256.get(settings));
         svc.setAck(HecSettings.ACK.get(settings));
         svc.setEnvelope(HecSettings.ENVELOPE.get(settings));
+        svc.setTrustedProxies(HecSettings.TRUSTED_PROXIES.get(settings));
         svc.memory = services.indicesService().getCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST);
         ClusterSettings cs = services.clusterService().getClusterSettings();
         cs.addSettingsUpdateConsumer(HecSettings.TARGET, indexer::setTarget);
         cs.addSettingsUpdateConsumer(HecSettings.TOKEN_SHA256, svc.tokens::set, TokenRegistry::validate);
+        cs.addSettingsUpdateConsumer(HecSettings.TRUSTED_PROXIES, svc::setTrustedProxies);
         cs.addSettingsUpdateConsumer(HecSettings.QUERY_STRING_AUTH, svc::setQueryStringAuth);
         cs.addSettingsUpdateConsumer(HecSettings.ACK, svc::setAck);
         cs.addSettingsUpdateConsumer(HecSettings.ENVELOPE, svc::setEnvelope);

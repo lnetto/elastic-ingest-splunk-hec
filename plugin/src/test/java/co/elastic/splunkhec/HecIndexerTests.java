@@ -305,4 +305,22 @@ class HecIndexerTests {
         assertEquals(1, fake.bulks.size());
         assertEquals(new HecIndexer.Result(2000, 500, true, -1), r);
     }
+
+    @Test
+    void batchIsWrittenToTheTargetItWasCheckedAgainst() {
+        FakeClient fake = new FakeClient();
+        fake.who = apiKey();
+        HecIndexer ix = indexer(fake, true);
+        String checked = ix.target();
+        assertEquals("logs-splunk.hec-default", checked);
+        ix.setTarget("logs-other-{sourcetype}");   // the setting changes while a request is on its way
+        AtomicReference<HecIndexer.Result> out = new AtomicReference<>();
+        ix.index(events(2500), REQ, checked, ActionListener.wrap(out::set, e -> { throw new AssertionError(e); }));
+        assertEquals(new HecIndexer.Result(2500, 0, false, -1), out.get());
+        assertEquals(Set.of("logs-splunk.hec-default"),
+            fake.bulks.stream().flatMap(b -> b.requests().stream()).map(r -> r.index()).collect(java.util.stream.Collectors.toSet()));
+        // the next request gets the new one
+        run(ix, 1);
+        assertEquals("logs-other-st", fake.bulks.get(2).requests().get(0).index());
+    }
 }
