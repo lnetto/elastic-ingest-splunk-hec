@@ -126,20 +126,34 @@ final class HecIndexer {
             indexFrom(events, 0, null, req, null, Result.NONE, listener);
             return;
         }
-        Result notIndexed = new Result(0, events.size(), true, -1);
         if (auth == null) {
             keyProblem("is not set in the keystore", null);
-            listener.onResponse(notIndexed);
+            listener.onResponse(new Result(0, events.size(), true, -1));
             return;
         }
+        indexFrom(events, 0, null, req, auth, Result.NONE, listener);
+    }
+
+    /**
+     * Indexes the batch from event {@code start} on, slice by slice. {@code rest}: the documents of that event that the
+     * slice before had no room for (a metric event's documents can span slices), or null to start with the whole event.
+     */
+    private void indexFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
+                           Result before, ActionListener<Result> listener) {
+        if (auth == null) {
+            bulkFrom(events, start, rest, req, null, before, listener);
+            return;
+        }
+        Result notIndexed = new Result(before.indexed(), before.failed() + events.size() - start, true, before.firstFailed());
         // An action this node runs for itself, with credentials that don't authenticate (an invalidated, expired or
         // mistyped key), runs as the internal _system user instead of failing, and _system can write to any existing
-        // index. So check first that the key really authenticates as an API key, and never index otherwise.
+        // index. So check first that the key really authenticates as an API key, and never index otherwise. Before
+        // every slice, not once a request: a large batch takes a while, and the key can be invalidated meanwhile.
         try (ThreadContext.StoredContext ignore = threadContext.stashContext()) {
             threadContext.putHeader("Authorization", auth);
             client.execute(AuthenticateAction.INSTANCE, AuthenticateRequest.INSTANCE, ActionListener.wrap(r -> {
                 if (r.authentication().isApiKey()) {
-                    indexFrom(events, 0, null, req, auth, Result.NONE, listener);
+                    bulkFrom(events, start, rest, req, auth, before, listener);
                 } else {
                     keyProblem("authenticates as [" + r.authentication().getEffectiveSubject().getUser().principal() + "], not as an API key",
                         null);
@@ -162,12 +176,9 @@ final class HecIndexer {
         }
     }
 
-    /**
-     * Indexes one slice, then the next. {@code rest}: the documents of event {@code start} that the slice before had no
-     * room for (a metric event's documents can span slices), or null to start with the whole event.
-     */
-    private void indexFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
-                           Result before, ActionListener<Result> listener) {
+    /** One slice as a bulk request, then {@link #indexFrom} for what is left. */
+    private void bulkFrom(List<HecParser.HecEvent> events, int start, Iterator<Map<String, Object>> rest, Request req, String auth,
+                          Result before, ActionListener<Result> listener) {
         BulkRequest bulk = new BulkRequest();
         boolean minimal = this.minimal;
         // event number of each bulk item: a metric event can be several documents
